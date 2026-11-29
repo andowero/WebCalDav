@@ -1,17 +1,26 @@
-import hmac
 import os
 from dataclasses import dataclass
 
 import structlog
 from fastapi import Request
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .config import settings
-from .crypto import derive_kek, generate_dek, make_verifier, unwrap_dek, wrap_dek
+from .crypto import derive_kek, generate_dek, make_verifier, unwrap_dek, verify_kek, wrap_dek
 from .models import User, UserSettings
 
 logger = structlog.get_logger()
+
+
+def client_ip(request: Request) -> str:
+    # Behind the reverse proxy the socket peer is the proxy itself; the real
+    # client is the rightmost X-Forwarded-For entry (the one our proxy added).
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[-1].strip()
+    return request.client.host if request.client else "unknown"
 
 
 @dataclass
@@ -23,12 +32,20 @@ class HeaderAuthAttempt:
     reason: str | None
 
 
+_MAX_PRINCIPAL_LENGTH = 320  # matches the admin CLI / login email column; RFC 5321 max
+
+
 def get_header_principal(request: Request) -> str | None:
     raw = request.headers.get(settings.header_auth_header_name)
     if raw is None:
         return None
-    principal = raw.strip().lower()
-    return principal or None
+    # Kept verbatim (no case-folding) to match admin.py / routers/auth.py, which both
+    # store and look up User.email case-sensitively — folding case here only would
+    # split admin-provisioned and header-provisioned accounts for the same principal.
+    principal = raw.strip()
+    if not principal or len(principal) > _MAX_PRINCIPAL_LENGTH:
+        return None
+    return principal
 
 
 def _password_material(principal: str) -> str:
@@ -77,7 +94,16 @@ async def get_or_create_header_user(principal: str, db: AsyncSession) -> tuple[U
         must_change_password=False,
     )
     db.add(user)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        user = (
+            await db.execute(select(User).where(User.email == principal))
+        ).scalar_one_or_none()
+        if user is None:
+            raise
+        return user, False
     await db.refresh(user)
     return user, True
 
@@ -113,8 +139,7 @@ async def try_header_auth(request: Request, db: AsyncSession) -> HeaderAuthAttem
 
     user, created_user = await get_or_create_header_user(principal, db)
     kek = _derive_user_kek(user, principal)
-    verifier = make_verifier(kek)
-    if not hmac.compare_digest(verifier, user.password_verifier):
+    if not verify_kek(kek, user.password_verifier):
         logger.warning("header_auth_user_incompatible", user_id=user.id)
         return HeaderAuthAttempt(
             principal=principal,

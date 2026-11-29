@@ -17,12 +17,29 @@
 | v10       | Calendar sharing (links + .ics) for items/views/agenda    | Complete |
 | v11       | Keyboard accessibility + basic agenda screen-reader support | Complete |
 | v12       | Out-of-work day coloring (public holidays + weekend)      | Complete |
+| v13       | Optional reverse-proxy header authentication (SSO-adjacent) | Complete |
 
 ## Known issues
 
 - None currently open.
 
 ## Recent additions
+
+### Reverse-proxy header authentication (2026-09-20)
+- `HEADER_AUTHENTICATION=true` lets a trusted reverse proxy (e.g. Authelia/
+  Authentik forward-auth) assert identity via a header (default `Remote-User`)
+  instead of the app's own password form; users are auto-provisioned on first
+  sighting of a new principal. Requires `HEADER_AUTH_SECRET` (mixed into the
+  per-user KEK derivation alongside the header principal) and a proxy that
+  strips any client-supplied copy of the trusted header before forwarding.
+- `GET /` falls through to header auth whenever there is no *valid* session —
+  no cookie, or a cookie whose session has expired/been wiped by a restart —
+  not just when the cookie is absent, so header users aren't locked out by
+  idle-timeout or a container restart.
+- Both `GET /` and `POST /auth/header-login` are gated by the same per-IP
+  `LoginRateLimiter` as `/auth/login`, since a header-auth attempt still costs
+  a full argon2id KEK derivation.
+- See `webcaldav/header_auth.py`, `routers/auth.py` (`POST /auth/header-login`).
 
 ### Out-of-work day coloring (holidays + weekend)
 - Colors public holidays and country-correct weekend days red (day number +

@@ -60,6 +60,7 @@ extend-immutable-calls = ["fastapi.Depends"]
 # to the files that actually talk to external services — a new blind except
 # elsewhere still fails lint.
 "webcaldav/caldav_client.py" = ["BLE001", "S110", "S112", "DTZ001"]
+"webcaldav/header_auth.py" = ["BLE001"]
 "webcaldav/mcp_server.py" = ["BLE001"]
 "webcaldav/shares.py" = ["BLE001"]
 "webcaldav/tokens.py" = ["BLE001"]

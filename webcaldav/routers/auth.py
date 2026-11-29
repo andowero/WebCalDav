@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..config import settings
 from ..crypto import derive_kek, make_verifier, unwrap_dek, verify_kek, wrap_dek
 from ..deps import get_current_session, get_db, get_login_rate_limiter, get_session_store
-from ..header_auth import resolve_idle_timeout_for_user, try_header_auth
+from ..header_auth import client_ip, resolve_idle_timeout_for_user, try_header_auth
 from ..metrics import active_sessions
 from ..models import User, UserSettings
 from ..ratelimit import LoginRateLimiter
@@ -35,15 +35,6 @@ class ChangePasswordRequest(BaseModel):
     new_password: str
 
 
-def _client_ip(request: Request) -> str:
-    # Behind the reverse proxy the socket peer is the proxy itself; the real
-    # client is the rightmost X-Forwarded-For entry (the one our proxy added).
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[-1].strip()
-    return request.client.host if request.client else "unknown"
-
-
 @router.post("/login")
 async def login(
     req: LoginRequest,
@@ -55,7 +46,7 @@ async def login(
 ) -> dict[str, Any]:
     # Throttle before the argon2 derivation — each unauthenticated request
     # otherwise costs a full memory-hard hash (CPU/RAM amplification).
-    ip = _client_ip(request)
+    ip = client_ip(request)
     retry_after = limiter.check(ip)
     if retry_after is not None:
         logger.warning("login_rate_limited", ip=ip)
@@ -134,7 +125,21 @@ async def header_login(
     response: Response,
     db: AsyncSession = Depends(get_db),
     store: SessionStore = Depends(get_session_store),
+    limiter: LoginRateLimiter = Depends(get_login_rate_limiter),
 ) -> dict[str, Any]:
+    # Same throttle as /auth/login: a matched or auto-provisioned header principal
+    # still costs a full argon2id derivation, so gate it the same way.
+    ip = client_ip(request)
+    retry_after = limiter.check(ip)
+    if retry_after is not None:
+        logger.warning("header_login_rate_limited", ip=ip)
+        raise HTTPException(
+            status_code=429,
+            detail="Too many login attempts, try again later",
+            headers={"Retry-After": str(retry_after)},
+        )
+    limiter.record(ip)
+
     result = await try_header_auth(request, db)
     if result.reason == "disabled":
         raise HTTPException(status_code=404, detail="Header authentication is disabled")
@@ -149,6 +154,7 @@ async def header_login(
             ),
         )
 
+    limiter.reset(ip)
     idle_timeout = await resolve_idle_timeout_for_user(result.user.id, db)
     session_id = store.create(result.user.id, result.dek, restricted=False, idle_timeout=idle_timeout)
     active_sessions.set(store.active_count)

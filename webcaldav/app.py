@@ -13,10 +13,15 @@ from starlette.middleware.base import RequestResponseEndpoint
 
 from .config import settings
 from .db import create_tables, get_session_factory, init_engine
-from .deps import get_session_store, init_login_rate_limiter, init_session_store
-from .header_auth import resolve_idle_timeout_for_user, try_header_auth
+from .deps import (
+    get_login_rate_limiter,
+    get_session_store,
+    init_login_rate_limiter,
+    init_session_store,
+)
+from .header_auth import client_ip, resolve_idle_timeout_for_user, try_header_auth
 from .i18n import load_catalog, resolve_language
-from .metrics import http_requests_total
+from .metrics import active_sessions, http_requests_total
 from .models import User, UserSettings
 from .routers import (
     api_tokens,
@@ -158,65 +163,86 @@ async def root(request: Request) -> HTMLResponse:
     user_settings_holidays_enabled = False
     user_settings_holidays_country = "none"
 
-    if not session_id:
+    entry = None
+    if session_id:
         try:
-            async with get_session_factory()() as db:
-                result = await try_header_auth(request, db)
-                if result.user is not None and result.dek is not None:
-                    idle_timeout = await resolve_idle_timeout_for_user(result.user.id, db)
-                    store = get_session_store()
-                    new_session_id = store.create(
-                        result.user.id,
-                        result.dek,
-                        restricted=False,
-                        idle_timeout=idle_timeout,
-                    )
-                    session_id = new_session_id
-                    logger.info(
-                        "header_root_login",
-                        user_id=result.user.id,
-                        created_user=result.created_user,
-                    )
-                elif result.reason == "incompatible_user":
-                    logger.warning("header_root_login_incompatible_user")
+            entry = get_session_store().get(session_id)
+        except Exception:
+            logger.warning("root_session_lookup_failed", exc_info=True)
+            entry = None
+
+    # No cookie at all, *or* a cookie whose session is gone (idle-timeout expiry,
+    # process restart — sessions are in-memory): either way, give header auth a
+    # chance before falling back to the anonymous login form.
+    if entry is None:
+        try:
+            # Same throttle as /auth/login and /auth/header-login: a header-auth
+            # attempt still costs a full argon2id derivation.
+            ip = client_ip(request)
+            limiter = get_login_rate_limiter()
+            if limiter.check(ip) is None:
+                limiter.record(ip)
+                async with get_session_factory()() as db:
+                    result = await try_header_auth(request, db)
+                    if result.user is not None and result.dek is not None:
+                        limiter.reset(ip)
+                        idle_timeout = await resolve_idle_timeout_for_user(result.user.id, db)
+                        store = get_session_store()
+                        new_session_id = store.create(
+                            result.user.id,
+                            result.dek,
+                            restricted=False,
+                            idle_timeout=idle_timeout,
+                        )
+                        session_id = new_session_id
+                        entry = store.get(new_session_id)
+                        active_sessions.set(store.active_count)
+                        logger.info(
+                            "header_root_login",
+                            user_id=result.user.id,
+                            created_user=result.created_user,
+                        )
+                    elif result.reason == "incompatible_user":
+                        logger.warning(
+                            "header_root_login_incompatible_user",
+                            user_id=result.user.id if result.user else None,
+                            principal=result.principal,
+                        )
         except Exception:
             logger.warning("header_root_login_failed", exc_info=True)
 
-    if session_id:
+    if entry is not None:
         try:
-            store = get_session_store()
-            entry = store.get(session_id)
-            if entry:
-                state = "restricted" if entry.restricted else "authenticated"
-                async with get_session_factory()() as db:
-                    user = (
-                        await db.execute(select(User).where(User.id == entry.user_id))
-                    ).scalar_one_or_none()
-                    if user:
-                        user_email = user.email
-                    s = (
-                        await db.execute(
-                            select(UserSettings).where(UserSettings.user_id == entry.user_id)
-                        )
-                    ).scalar_one_or_none()
-                    if s:
-                        user_settings_tz = s.timezone
-                        user_settings_fdow = s.first_day_of_week
-                        user_settings_timefmt = s.time_format
-                        user_settings_datefmt = s.date_format
-                        user_settings_default_view = s.default_view
-                        user_settings_auto_logout_enabled = s.auto_logout_enabled
-                        user_settings_auto_logout_timeout = s.auto_logout_timeout_seconds
-                        user_settings_notifications_enabled = s.notifications_enabled
-                        user_settings_completed_task_display = s.completed_task_display
-                        user_settings_undated_task_display = s.undated_task_display
-                        user_settings_theme = s.theme
-                        user_settings_language = s.language
-                        user_settings_double_click_to_create_events = (
-                            s.double_click_to_create_events
-                        )
-                        user_settings_holidays_enabled = s.holidays_enabled
-                        user_settings_holidays_country = s.holidays_country
+            state = "restricted" if entry.restricted else "authenticated"
+            async with get_session_factory()() as db:
+                user = (
+                    await db.execute(select(User).where(User.id == entry.user_id))
+                ).scalar_one_or_none()
+                if user:
+                    user_email = user.email
+                s = (
+                    await db.execute(
+                        select(UserSettings).where(UserSettings.user_id == entry.user_id)
+                    )
+                ).scalar_one_or_none()
+                if s:
+                    user_settings_tz = s.timezone
+                    user_settings_fdow = s.first_day_of_week
+                    user_settings_timefmt = s.time_format
+                    user_settings_datefmt = s.date_format
+                    user_settings_default_view = s.default_view
+                    user_settings_auto_logout_enabled = s.auto_logout_enabled
+                    user_settings_auto_logout_timeout = s.auto_logout_timeout_seconds
+                    user_settings_notifications_enabled = s.notifications_enabled
+                    user_settings_completed_task_display = s.completed_task_display
+                    user_settings_undated_task_display = s.undated_task_display
+                    user_settings_theme = s.theme
+                    user_settings_language = s.language
+                    user_settings_double_click_to_create_events = (
+                        s.double_click_to_create_events
+                    )
+                    user_settings_holidays_enabled = s.holidays_enabled
+                    user_settings_holidays_country = s.holidays_country
         except Exception:
             logger.warning("root_session_lookup_failed", exc_info=True)
 
